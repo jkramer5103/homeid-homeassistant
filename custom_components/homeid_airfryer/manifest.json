@@ -5,13 +5,13 @@
     "frontend",
     "http"
   ],
-  "dependencies": [
-    "websocket_api"
-  ],
   "codeowners": [
     "@jkramer5103"
   ],
   "config_flow": true,
+  "dependencies": [
+    "websocket_api"
+  ],
   "documentation": "https://github.com/jkramer5103/homeid-homeassistant",
   "integration_type": "device",
   "iot_class": "cloud_polling",
