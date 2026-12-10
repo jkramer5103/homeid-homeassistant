@@ -80,7 +80,29 @@ You need [HACS](https://hacs.xyz/docs/use/) installed in Home Assistant.
    responds, then creates the **Airfryer** device. Assign an area if you want.
 
 Your device is at **Settings → Devices & services → Philips HomeID Airfryer → 1 device**.
-Click **Add to dashboard** on the device page to get a ready-made card.
+
+## Step 3: Add the airfryer card
+
+The integration ships its own dashboard card; nothing extra to install. Edit a
+dashboard → **+ Add card** → search for **HomeID Airfryer**, or paste this into
+a manual card:
+
+```yaml
+type: custom:homeid-airfryer-card
+device_id: <airfryer device id>   # pre-filled when added from the card picker
+```
+
+- **Before a cook:** set temperature and time with the − / + buttons (hold to
+  repeat), or tap one of your presets, then **Start**. The button shows when
+  the food will be ready.
+- **Presets:** set a temperature and time, tap **Save as preset**, and name it.
+  Tap the pencil to delete presets. They are stored in Home Assistant, so every
+  phone and tablet sees the same list.
+- **During a cook:** a live countdown with the finish time, −1 / +1 min, Pause /
+  Resume and Stop.
+- Problems (drawer open, appliance unreachable, a refused command) are shown in
+  the card. While a command runs its buttons are disabled, so a double tap can
+  never send it twice.
 
 ### If setup fails
 
@@ -124,25 +146,22 @@ logger:
 | Entity | Purpose |
 | --- | --- |
 | `sensor.*_state` | `standby`, `idle`, `setting`, `cooking`, `pause`, `finish` |
-| `sensor.*_remaining_time`, `sensor.*_total_cook_time` | Timer reported by the appliance |
-| `sensor.*_target_temperature`, `sensor.*_active_program` | Current settings |
+| `sensor.*_remaining_time` | Countdown; 0 when nothing is cooking |
+| `sensor.*_finish_time` | When the running cook will be done (timestamp) |
+| `sensor.*_total_cook_time`, `sensor.*_target_temperature` | Settings of the current cook |
 | `sensor.*_error_code` (diagnostic), `binary_sensor.*_problem` | Appliance error reporting |
 | `binary_sensor.*_drawer`, `binary_sensor.*_cooking` | Drawer open; cook running or paused |
-| `number.*_temperature`, `number.*_cook_time`, `select.*_program` | Settings for the next **Start** |
+| `number.*_temperature`, `number.*_cook_time` | Settings for the next **Start**; live settings during a cook |
 | `button.*_start`, `*_pause`, `*_resume`, `*_stop` | Controls |
 
-The temperature and cook-time numbers stage values for the next start. When a
-cook is active or paused, changing them updates the running cook. Temperature
-is changed directly. Cook time sets the remaining countdown on a local
-connection. Over the cloud it sets the **total** cook time, because the
-appliance's cloud control port has no remaining-time field.
-Selecting the *Keep warm* program starts keep warm at 80 °C for up to 30
-minutes.
+During a cook the numbers show and change the running cook. Over the cloud,
+cook time is the **total** cook time, because the appliance's cloud control
+port has no remaining-time field (use `add_time` to extend by minutes).
 
-Every command is confirmed by the appliance's reported state, not just by the
-acknowledgement. Start checks that the drawer is closed. A failed or
-unconfirmed command raises an error in the UI. Check the state before
-retrying.
+Every command is confirmed by the state the appliance reports, not just by the
+acknowledgement, and is sent once. Start refuses straight away when the drawer
+is open. A second command while one is still running is refused instead of
+queued, so nothing happens twice.
 
 ## Services
 
@@ -152,11 +171,22 @@ All services return the confirmed status as response data.
 action: homeid_airfryer.start_cooking
 data:
   device_id: <airfryer device id>
+  preset: Fries           # a preset saved on the card, or give both of:
   temperature: 180        # 40–200 °C (104–400 °F with fahrenheit: true)
   duration: "00:15:00"    # 1–60 minutes
-  preset: fresh_fries     # optional built-in program
-  # recipe_id: ABC123     # optional HomeID custom preset short ID
 ```
+
+A preset fills in whatever you leave out, so `preset: Fries` with
+`duration: "00:10:00"` uses the preset's temperature for 10 minutes.
+
+```yaml
+action: homeid_airfryer.add_time       # running or paused cook
+data:
+  device_id: <airfryer device id>
+  duration: "00:02:00"                  # negative values shorten it
+```
+
+`homeid_airfryer.pause`, `resume` and `stop` take only `device_id`.
 
 ```yaml
 action: homeid_airfryer.update_settings   # active or paused cook
@@ -165,13 +195,6 @@ data:
   temperature: 190
   remaining: "00:05:00"   # local connection only; over the cloud use
                           # duration: total cook time
-```
-
-```yaml
-action: homeid_airfryer.keep_warm
-data:
-  device_id: <airfryer device id>
-  duration: "00:20:00"    # up to 30 minutes
 ```
 
 Example automation, to notify when food is ready. Firmware 0.5.6 over FUSION
@@ -191,30 +214,38 @@ actions:
       message: The airfryer is done.
 ```
 
-## Polling
+## Updates and polling
 
-Local appliances are polled every 15 s. Cloud appliances are polled every 30 s
-over the same MQTT connection. Each poll requests a fresh status, and cached
-values are never reported as current. If the appliance is offline or
-unplugged, its entities become unavailable until it reconnects.
+Over the cloud the appliance pushes every change, and Home Assistant shows it
+the moment it arrives (typically within a second of a command). Polling only
+fills gaps: every 10 s during a cook and every 30 s otherwise (5 s and 15 s on
+a local connection). The finish time is computed once from the appliance's
+countdown, so the card's timer runs smoothly between updates. If the appliance
+is offline, its entities become unavailable until it reconnects.
 
-When idle, some cloud appliances (HD9285 firmware 0.5.6) put their cooking
-controller to sleep while Wi-Fi stays connected. A sleeping controller does
-not answer status requests. Polling does not wake it. Instead, the state and
-error come from the Philips cloud's latest report, and temperature, times,
-program, and drawer show *unknown* until the next cook. Pressing a button or
-changing a value wakes the appliance first. That first command can take up to
-about 30 seconds.
+When off, the HD9285 (firmware 0.5.6) puts its cooking controller to sleep
+while Wi-Fi stays connected. Polling does not wake it; the state comes from
+the Philips cloud's latest report. A command wakes it directly.
 
 ## Validation status
 
-Verified live on 2026-11-15 with an HD9285 (firmware 0.5.6) over FUSION in
-Home Assistant 2026.2.3: setup, MQTT connection, and status/entity reporting.
-Version 0.1.1 status reads were re-checked live against the same appliance.
-Waking a sleeping controller is covered by simulated tests only.
-The underlying client has also started a real cook (180 °C / 60 s). Pause,
-resume, stop, settings changes, and keep warm are covered by tests against a
-simulated client only.
+Verified live on 2026-12-10 with an HD9285 (firmware 0.5.6) over FUSION in Home
+Assistant, including real heating cooks started from the services and from
+the card:
+
+| Action | Confirmed in |
+| --- | --- |
+| Start from standby (160 °C, 3 min) | 2.5–3 s |
+| Add / remove a minute | 1–1.5 s, finish time moves with it |
+| Pause, resume | about 1 s each; finish time shifts by the paused time |
+| Stop | 2–3 s, back to `standby` |
+| Start with the drawer open | refused in about 1.3 s, nothing sent |
+| Second tap while a command runs | refused straight away; the first one completes |
+
+Pushed status updates and the card's countdown and finish time were checked
+against the appliance's display. Edge cases the appliance rarely shows (dropped
+acknowledgements, busy replies, sleep) are covered by tests against a
+simulated appliance that behaves like the real one.
 
 ## Development
 

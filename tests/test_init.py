@@ -27,7 +27,7 @@ async def test_entities_reflect_status(hass, fake_airfryer, config_entry):
     assert hass.states.get("sensor.airfryer_state").state == "cooking"
     assert hass.states.get("sensor.airfryer_remaining_time").state == "7.0"
     assert hass.states.get("sensor.airfryer_target_temperature").state == "180"
-    assert hass.states.get("sensor.airfryer_active_program").state == "fresh_fries"
+    assert hass.states.get("sensor.airfryer_active_program") is None
     assert hass.states.get("binary_sensor.airfryer_drawer").state == "off"
     assert hass.states.get("binary_sensor.airfryer_cooking").state == "on"
     assert hass.states.get("binary_sensor.airfryer_problem").state == "off"
@@ -35,27 +35,16 @@ async def test_entities_reflect_status(hass, fake_airfryer, config_entry):
 
 async def test_start_button_uses_staged_settings(hass, fake_airfryer, config_entry):
     await _setup(hass, config_entry)
+    assert hass.states.get("select.airfryer_program") is None  # built-in programs are gone
     await hass.services.async_call("number", "set_value",
                                    {ATTR_ENTITY_ID: "number.airfryer_temperature", "value": 160}, blocking=True)
     await hass.services.async_call("number", "set_value",
                                    {ATTR_ENTITY_ID: "number.airfryer_cook_time", "value": 12}, blocking=True)
-    await hass.services.async_call("select", "select_option",
-                                   {ATTR_ENTITY_ID: "select.airfryer_program", "option": "fish"}, blocking=True)
     client = fake_airfryer.instances[-1]
     assert client.calls == []  # Idle appliance: values are only staged.
     await hass.services.async_call("button", "press", {ATTR_ENTITY_ID: "button.airfryer_start"}, blocking=True)
-    assert client.calls == [("start_cooking", (160, 720), {"preset": 4})]
+    assert client.calls == [("start_cooking", (160, 720), {})]
     assert hass.states.get("sensor.airfryer_state").state == "cooking"
-
-
-async def test_keep_warm_program(hass, fake_airfryer, config_entry):
-    await _setup(hass, config_entry)
-    await hass.services.async_call("select", "select_option",
-                                   {ATTR_ENTITY_ID: "select.airfryer_program", "option": "keep_warm"}, blocking=True)
-    await hass.services.async_call("number", "set_value",
-                                   {ATTR_ENTITY_ID: "number.airfryer_cook_time", "value": 45}, blocking=True)
-    await hass.services.async_call("button", "press", {ATTR_ENTITY_ID: "button.airfryer_start"}, blocking=True)
-    assert fake_airfryer.instances[-1].calls == [("keep_warm", (1800,), {})]
 
 
 async def test_setpoints_apply_live_while_cooking(hass, fake_airfryer, config_entry):
@@ -119,16 +108,14 @@ async def test_services(hass, fake_airfryer, config_entry):
     await _setup(hass, config_entry)
     device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "ext-123")})
     response = await hass.services.async_call(DOMAIN, "start_cooking", {
-        "device_id": device.id, "temperature": 200, "duration": {"minutes": 20}, "preset": "cake",
+        "device_id": device.id, "temperature": 200, "duration": {"minutes": 20},
     }, blocking=True, return_response=True)
     assert response["state"] == "cooking"
     await hass.services.async_call(DOMAIN, "update_settings", {
         "device_id": device.id, "remaining": "00:03:00"}, blocking=True)
-    await hass.services.async_call(DOMAIN, "keep_warm", {"device_id": device.id}, blocking=True)
     assert fake_airfryer.instances[-1].calls == [
-        ("start_cooking", (200, 1200), {"fahrenheit": False, "preset": 5, "recipe_id": None}),
+        ("start_cooking", (200, 1200), {"fahrenheit": False, "recipe_id": None}),
         ("update_settings", (), {"temperature": None, "seconds": None, "remaining_seconds": 180}),
-        ("keep_warm", (1800,), {}),
     ]
 
 
@@ -169,3 +156,103 @@ async def test_diagnostics_redact_credentials(hass, fake_airfryer, config_entry)
     assert "refresh-1" not in text and "user@example.com" not in text and "ext-123" not in text
     assert result["entry"]["device"]["transport"] == "fusion"
     assert result["status"]["state"] == "idle"
+
+
+async def test_timer_reads_zero_when_not_cooking(hass, fake_airfryer, config_entry):
+    # The appliance leaves its last countdown in cur_time after a cook.
+    fake_airfryer.status_value = make_status(status="standby", cur_time=60, time=60)
+    await _setup(hass, config_entry)
+    assert hass.states.get("sensor.airfryer_remaining_time").state == "0.0"
+    assert hass.states.get("sensor.airfryer_finish_time").state == "unknown"
+    assert hass.states.get("sensor.airfryer_total_cook_time").state == "unknown"
+
+
+async def test_pushed_observation_updates_immediately(hass, fake_airfryer, config_entry):
+    await _setup(hass, config_entry)
+    client = fake_airfryer.instances[-1]
+    pushed = Status.from_properties({"status": "cooking", "temp": 180, "temp_unit": False, "time": 900,
+                                     "cur_time": 600, "drawer_open": False, "preset": 0, "error": 0},
+                                    observed_at=1_800_000_000)
+    client.push(pushed)
+    await hass.async_block_till_done()
+    assert hass.states.get("sensor.airfryer_state").state == "cooking"
+    assert hass.states.get("sensor.airfryer_remaining_time").state == "10.0"
+    assert hass.states.get("sensor.airfryer_finish_time").state == "2027-01-15T08:10:00+00:00"
+    # While cooking, the setpoint numbers show what the appliance is doing.
+    assert hass.states.get("number.airfryer_cook_time").state == "15"
+    assert config_entry.runtime_data.update_interval.total_seconds() == 10
+
+
+async def test_second_command_is_refused_while_first_runs(hass, fake_airfryer, config_entry):
+    import asyncio
+
+    await _setup(hass, config_entry)
+    client = fake_airfryer.instances[-1]
+    release = asyncio.Event()
+
+    async def slow_start(*args, **kwargs):
+        await release.wait()
+        return client._record("start_cooking", *args, **kwargs)
+
+    client.start_cooking = slow_start
+    first = hass.async_create_task(hass.services.async_call(
+        "button", "press", {ATTR_ENTITY_ID: "button.airfryer_start"}, blocking=True))
+    await asyncio.sleep(0)
+    await asyncio.sleep(0)
+    with pytest.raises(HomeAssistantError) as err:
+        await hass.services.async_call("button", "press", {ATTR_ENTITY_ID: "button.airfryer_start"}, blocking=True)
+    assert err.value.translation_key == "busy"
+    release.set()
+    await first
+    assert [call[0] for call in client.calls] == ["start_cooking"]
+
+
+async def test_custom_presets(hass, hass_ws_client, fake_airfryer, config_entry):
+    await _setup(hass, config_entry)
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "ext-123")})
+    ws = await hass_ws_client(hass)
+    await ws.send_json({"id": 1, "type": f"{DOMAIN}/presets/subscribe"})
+    assert (await ws.receive_json())["success"]
+    assert (await ws.receive_json())["event"] == {"presets": []}
+
+    await ws.send_json({"id": 2, "type": f"{DOMAIN}/presets/save", "name": " Fries ", "temperature": 190, "minutes": 18})
+    assert (await ws.receive_json())["event"]["presets"] == [{"name": "Fries", "temperature": 190, "minutes": 18}]
+    assert (await ws.receive_json())["success"]
+    # Saving under the same name (any case) overwrites.
+    await ws.send_json({"id": 3, "type": f"{DOMAIN}/presets/save", "name": "fries", "temperature": 200, "minutes": 20})
+    assert (await ws.receive_json())["event"]["presets"] == [{"name": "fries", "temperature": 200, "minutes": 20}]
+    assert (await ws.receive_json())["success"]
+    await ws.send_json({"id": 4, "type": f"{DOMAIN}/presets/save", "name": "Hot", "temperature": 250, "minutes": 5})
+    assert not (await ws.receive_json())["success"]  # out of range
+
+    await hass.services.async_call(DOMAIN, "start_cooking", {"device_id": device.id, "preset": "FRIES"}, blocking=True)
+    await hass.services.async_call(DOMAIN, "stop", {"device_id": device.id}, blocking=True)
+    await hass.services.async_call(DOMAIN, "start_cooking", {
+        "device_id": device.id, "preset": "fries", "duration": 600}, blocking=True)
+    assert fake_airfryer.instances[-1].calls[0] == ("start_cooking", (200, 1200), {"fahrenheit": False, "recipe_id": None})
+    assert fake_airfryer.instances[-1].calls[-1] == ("start_cooking", (200, 600), {"fahrenheit": False, "recipe_id": None})
+    with pytest.raises(HomeAssistantError, match="Nope"):
+        await hass.services.async_call(DOMAIN, "start_cooking", {"device_id": device.id, "preset": "Nope"}, blocking=True)
+    with pytest.raises(HomeAssistantError):
+        await hass.services.async_call(DOMAIN, "start_cooking", {"device_id": device.id}, blocking=True)
+
+    await ws.send_json({"id": 5, "type": f"{DOMAIN}/presets/delete", "name": "Fries"})
+    assert (await ws.receive_json())["event"]["presets"] == []
+    assert (await ws.receive_json())["success"]
+
+
+async def test_add_time_and_stop_services(hass, fake_airfryer, config_entry):
+    fake_airfryer.status_value = make_status(status="cooking", time=900, cur_time=300)
+    await _setup(hass, config_entry)
+    device = dr.async_get(hass).async_get_device(identifiers={(DOMAIN, "ext-123")})
+    await hass.services.async_call(DOMAIN, "add_time", {"device_id": device.id}, blocking=True)
+    fake_airfryer.status_value = make_status(status="cooking", time=900, cur_time=300)
+    await hass.services.async_call(DOMAIN, "add_time", {"device_id": device.id, "duration": -120},
+                                   blocking=True)
+    await hass.services.async_call(DOMAIN, "stop", {"device_id": device.id}, blocking=True)
+    assert fake_airfryer.instances[-1].calls == [
+        ("update_settings", (), {"seconds": 960}),
+        ("update_settings", (), {"seconds": 780}),
+        ("stop", (), {}),
+    ]
+    assert hass.states.get("sensor.airfryer_state").state == "standby"

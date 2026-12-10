@@ -5,8 +5,11 @@ start_cooking:
       selector:
         device:
           integration: homeid_airfryer
+    preset:
+      example: Fries
+      selector:
+        text:
     temperature:
-      required: true
       example: 180
       selector:
         number:
@@ -14,7 +17,6 @@ start_cooking:
           max: 400
           unit_of_measurement: "°"
     duration:
-      required: true
       example: "00:15:00"
       selector:
         duration:
@@ -22,21 +24,6 @@ start_cooking:
       default: false
       selector:
         boolean:
-    preset:
-      default: manual
-      selector:
-        select:
-          translation_key: preset
-          options:
-            - manual
-            - frozen_snacks
-            - fresh_fries
-            - chicken_drumsticks
-            - fish
-            - cake
-            - meat_chops
-            - vegetables
-            - keep_warm
     recipe_id:
       selector:
         text:
@@ -61,7 +48,31 @@ update_settings:
       selector:
         duration:
 
-keep_warm:
+pause:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: homeid_airfryer
+
+resume:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: homeid_airfryer
+
+stop:
+  fields:
+    device_id:
+      required: true
+      selector:
+        device:
+          integration: homeid_airfryer
+
+add_time:
   fields:
     device_id:
       required: true
@@ -70,6 +81,7 @@ keep_warm:
           integration: homeid_airfryer
     duration:
       default:
-        minutes: 30
+        minutes: 1
       selector:
         duration:
+          allow_negative: true

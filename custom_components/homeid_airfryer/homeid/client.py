@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import logging
 import math
 import time
 from collections.abc import AsyncIterator, Callable
@@ -15,10 +16,33 @@ from ._vendor.local_api import PhilipsLocalAPI
 from ._vendor.local_models import LocalDeviceInfo, LocalDeviceState
 from ._vendor.mqtt_api import FusionDeviceInfo, PhilipsMQTTClient
 
-# A status-port read normally answers within about a second.
+_LOGGER = logging.getLogger(__name__)
+
+# A status-port read normally answers within about a second. Polls allow for a
+# busy reply (retried after 3 s) before falling back to the cloud shadow.
 PORT_READ_TIMEOUT = 8.0
+# Before a command: how long an unanswered read waits before waking the
+# appliance. An awake appliance answers well within this.
+COMMAND_READ_TIMEOUT = 5.0
 # After a wake request the appliance rediscovers its ports before answering.
 WAKE_TIMEOUT = 20.0
+# How long a command waits for the appliance to report the expected state.
+CONFIRM_TIMEOUT = 15.0
+# While waiting for a state, re-read the status port this often unless the
+# appliance pushed an observation by itself.
+CONFIRM_READ_INTERVAL = 2.0
+# How long to wait for the acknowledgement of a single write.
+WRITE_ACK_TIMEOUT = 8.0
+# After a write the appliance pushes its new state within about a second; a
+# read sent in that window would only be answered busy.
+PUSH_GRACE = 1.5
+# During a cook the appliance pushes its status every second. An observation
+# this recent is current, so a command uses it instead of reading again: the
+# NCP refuses requests that collide with its own pushes, and every avoided
+# read is a second saved.
+FRESH_OBSERVATION = 2.5
+
+ACTIVE_STATES = frozenset({"cooking", "pause"})
 
 
 class CommandError(RuntimeError):
@@ -121,7 +145,12 @@ def cooking_settings(temperature: int, seconds: int, fahrenheit: bool = False,
 
 
 class Airfryer:
-    """Async context manager for local HTTPS/AES or FUSION MQTT control."""
+    """Async context manager for local HTTPS/AES or FUSION MQTT control.
+
+    Every airfryer status observation, whether it answers our own read, a read
+    by another client on the shared cloud channel, or an unsolicited push, is
+    delivered to the registered listeners as soon as it arrives.
+    """
 
     def __init__(self, config: DeviceConfig,
                  save_config: Callable[[DeviceConfig], None] | None = None) -> None:
@@ -138,10 +167,18 @@ class Airfryer:
         )
         self._mqtt: PhilipsMQTTClient | None = None
         self._latest: Status | None = None
+        # Counts airfryer status observations; waiting on a change of this
+        # number is how reads and confirmations detect fresh data.
         self._revision = 0
-        self._read_lock = asyncio.Lock()
+        self._mqtt_revision = 0
+        self._local_lock = asyncio.Lock()
         self._operation_lock = asyncio.Lock()
         self._token_lock = asyncio.Lock()
+        self._listeners: list[Callable[[Status], None]] = []
+        # Set when the last passive read found the controller asleep, so the
+        # next command wakes it straight away instead of first sitting out a
+        # read that cannot be answered.
+        self._asleep = False
         self._closed = False
 
     async def __aenter__(self) -> Self:
@@ -162,7 +199,7 @@ class Airfryer:
                 # now only collides with it and gets a busy reply. Wait for
                 # that answer, then fall back to an explicit read (which does
                 # not wake a sleeping appliance just because a client connected).
-                if await self._await_port_status(revision, PORT_READ_TIMEOUT) is None:
+                if await self._await_observation(revision, PORT_READ_TIMEOUT) is None:
                     await self.status(wake=False)
             return self
         except BaseException:
@@ -174,10 +211,36 @@ class Airfryer:
 
     async def close(self) -> None:
         self._closed = True
+        self._listeners.clear()
         if self._mqtt:
             await asyncio.to_thread(self._mqtt.disconnect)
         await self._api.close()
         await self._cloud.close()
+
+    def add_listener(self, listener: Callable[[Status], None]) -> Callable[[], None]:
+        """Call `listener` with every new appliance observation; returns an unsubscribe."""
+        self._listeners.append(listener)
+
+        def remove() -> None:
+            if listener in self._listeners:
+                self._listeners.remove(listener)
+
+        return remove
+
+    def _observe(self, status: Status) -> None:
+        self._latest = status
+        self._asleep = False
+        self._revision += 1
+        for listener in list(self._listeners):
+            try:
+                listener(status)
+            except Exception:  # a listener must not break the transport
+                _LOGGER.exception("Status listener failed")
+
+    @property
+    def latest(self) -> Status | None:
+        """The most recent appliance observation, if any."""
+        return self._latest
 
     async def _mqtt_credentials(self) -> tuple[dict[str, Any], str]:
         async with self._token_lock:
@@ -221,75 +284,119 @@ class Airfryer:
         await asyncio.to_thread(self._mqtt.connect, tokens["access_token"], signature)
 
     def _on_state(self, state: LocalDeviceState) -> None:
+        """Runs on the event loop for every MQTT state snapshot."""
+        if self._closed:
+            return
         properties = state.properties.get("airfryer")
         revision = state.properties.get("_homeid_airfryer_revision", 0)
-        if revision > self._revision and isinstance(properties, dict) and properties.get("status"):
-            self._latest = Status.from_properties(
-                properties, state.properties["_homeid_airfryer_observed_at"])
-            self._revision = revision
+        if revision > self._mqtt_revision and isinstance(properties, dict) and properties.get("status"):
+            self._mqtt_revision = revision
+            self._observe(Status.from_properties(
+                properties, state.properties["_homeid_airfryer_observed_at"]))
 
     @property
     def connected(self) -> bool:
         """Whether the transport is usable; a local client has no session."""
         return not self._closed and (self._mqtt is None or self._mqtt.connected)
 
+    async def maintain(self) -> None:
+        """Renew the cloud session before its access token expires.
+
+        Without this the broker drops the session when the token runs out and
+        commands sent in the reconnect gap fail.
+        """
+        mqtt = self._mqtt
+        if mqtt is None or self._closed or not mqtt.needs_token_refresh() or not mqtt.claim_reconnect():
+            return
+        try:
+            tokens, signature = await self._mqtt_credentials()
+            mqtt._refreshing = True  # keep reporting connected during the swap
+            try:
+                await asyncio.to_thread(mqtt._do_reconnect, tokens["access_token"], signature)
+            finally:
+                mqtt._refreshing = False
+        except Exception as err:  # noqa: BLE001 - the reactive loop recovers
+            _LOGGER.debug("Proactive MQTT refresh failed: %s", err)
+            mqtt.release_reconnect()
+            mqtt.start_reconnect()
+            return
+        mqtt.release_reconnect()
+
+    # -- reading ---------------------------------------------------------
+
     async def status(self, *, wake: bool = True) -> Status:
         """Read a fresh status.
 
         FUSION firmware (e.g. HD9285 0.5.6) parks the appliance controller in
         standby while Wi-Fi stays online; a parked controller answers no port
-        read. With wake=True (used before and after commands) the appliance
-        is woken and a real port status is required. With wake=False (for
-        passive monitoring) a fresh cloud shadow report is returned instead,
-        with source="shadow" and only state/error populated.
+        read. With wake=True (used before commands) the appliance is woken and
+        a real port status is required. With wake=False (for passive
+        monitoring) a fresh cloud shadow report is returned instead, with
+        source="shadow" and only the state populated.
         """
-        async with self._read_lock:
-            return await self._read_status(wake)
-
-    async def _read_status(self, wake: bool = True) -> Status:
         if self._closed:
             raise CommandError("Client is closed")
         if not self._mqtt:
+            return await self._local_read()
+        self._check_mqtt()
+        latest = self._latest
+        if (latest is not None and latest.source == "appliance"
+                and time.time() - latest.observed_at < FRESH_OBSERVATION):
+            return latest
+        if not (wake and self._asleep):
+            status = await self._fresh_port_status(COMMAND_READ_TIMEOUT if wake else PORT_READ_TIMEOUT)
+            if status is not None:
+                return status
+            if not wake:
+                self._asleep = True
+                return await self._shadow_status()
+        # The wake request rediscovers ports, which re-reads Status.
+        _LOGGER.debug("Airfryer did not answer a status read; waking it")
+        revision = self._revision
+        self._mqtt._cancel_port_queue()  # the unanswered read must not hold back the re-read
+        await asyncio.to_thread(self._mqtt.wake_airfryer)
+        status = await self._await_observation(revision, WAKE_TIMEOUT)
+        if status is not None:
+            return status
+        raise CommandError("Airfryer did not respond, even after a wake request; check that it is powered")
+
+    async def _local_read(self) -> Status:
+        async with self._local_lock:
             properties = await self._api.get_airfryer_status(self._device)
             if not isinstance(properties, dict) or not properties.get("status"):
                 raise CommandError("No usable airfryer status; check connectivity and credentials")
-            self._latest = Status.from_properties(properties)
-            return self._latest
-        self._check_mqtt()
-        status = await self._fresh_port_status(PORT_READ_TIMEOUT)
-        if status is not None:
+            status = Status.from_properties(properties)
+            self._observe(status)
             return status
-        if wake:
-            # The wake request rediscovers ports, which re-reads Status.
-            revision = self._revision
-            # Drop the unanswered read so it cannot hold back the re-read.
-            self._mqtt._cancel_port_queue()
-            await asyncio.to_thread(self._mqtt.wake_airfryer)
-            status = await self._await_port_status(revision, WAKE_TIMEOUT)
-            if status is not None:
-                return status
-            raise CommandError("Airfryer did not respond, even after a wake request; check that it is powered")
-        return await self._shadow_status()
 
     def _check_mqtt(self) -> None:
         if self._mqtt is None or not self._mqtt.connected:
-            raise CommandError("MQTT is disconnected; cached status is unavailable")
+            raise CommandError("Cloud connection is down; reconnecting")
         self._check_appliance_online()
+
+    def _request_read(self) -> None:
+        """Ask for the status port without blocking; replies arrive as observations."""
+        assert self._mqtt is not None
+        self._mqtt.refresh_airfryer_status()
 
     async def _fresh_port_status(self, timeout: float) -> Status | None:
         assert self._mqtt is not None
         revision = self._revision
-        await asyncio.to_thread(self._mqtt.refresh_airfryer_status)
-        return await self._await_port_status(revision, timeout)
+        await asyncio.to_thread(self._request_read)
+        return await self._await_observation(revision, timeout)
 
-    async def _await_port_status(self, revision: int, timeout: float) -> Status | None:
-        """Wait for a status-port observation newer than `revision`."""
-        deadline = asyncio.get_running_loop().time() + timeout
+    async def _await_observation(self, revision: int, timeout: float) -> Status | None:
+        """Wait for an observation newer than `revision`; None on timeout."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + timeout
         while self._revision == revision:
-            self._check_mqtt()
-            if asyncio.get_running_loop().time() >= deadline:
+            if self._mqtt is not None:
+                self._check_mqtt()
+            if self._closed:
+                raise CommandError("Client is closed")
+            if loop.time() >= deadline:
                 return None
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
         assert self._latest is not None
         return self._latest
 
@@ -313,11 +420,12 @@ class Airfryer:
         state = properties.get("productState")
         if not isinstance(state, str) or not state:
             raise CommandError("Appliance controller is asleep and the cloud reports no state")
-        error = properties.get("productError")
-        error = int(error) if isinstance(error, (int, str)) and str(error).isdigit() else None
+        # productError is not the cooking port's error code (a parked HD9285
+        # reports "4" while its Status port reports error 0), so it is kept in
+        # raw only and not presented as an appliance error.
         return Status(
             state=state, temperature=None, fahrenheit=None, duration_seconds=None,
-            remaining_seconds=None, drawer_open=None, preset=None, error=error,
+            remaining_seconds=None, drawer_open=None, preset=None, error=None,
             observed_at=properties.get("_homeid_shadow_observed_at", time.time()),
             raw={"productState": state, "productError": properties.get("productError")},
             source="shadow",
@@ -329,122 +437,185 @@ class Airfryer:
             if state and state.properties.get("connected") is False:
                 raise CommandError("Airfryer is offline (cloud reports connected=false); plug it in and reconnect")
 
-    async def _write(self, properties: dict[str, Any], *, recipe: bool = False) -> None:
+    # -- writing ---------------------------------------------------------
+
+    async def _write(self, properties: dict[str, Any], *, recipe: bool = False) -> bool:
+        """Send one write. Returns False when it went out but was never acknowledged.
+
+        An unacknowledged write may still have been applied, so callers confirm
+        the result from the reported state rather than failing (or resending)
+        right away. A refused write raises.
+        """
         if self._closed:
             raise CommandError("Client is closed")
-        if self._mqtt:
-            self._check_appliance_online()
-            if not self._mqtt.has_cooking_control_port():
-                await asyncio.to_thread(self._mqtt.wake_airfryer)
-                deadline = asyncio.get_running_loop().time() + 10
-                while not self._mqtt.has_cooking_control_port():
-                    if asyncio.get_running_loop().time() >= deadline:
-                        raise CommandError("Device did not advertise a cooking control port")
-                    await asyncio.sleep(0.2)
-            accepted, code, name = await asyncio.to_thread(
-                self._mqtt.send_port_command_and_wait,
-                "recipe_control" if recipe else "control", "setPort", properties)
-            if not accepted:
-                raise CommandError(f"Device command unconfirmed or rejected: {name} ({code}); query status before retrying")
-        else:
+        if not self._mqtt:
             result = await self._api._request(self._device, "airfryer", method="PUT", data=properties)
             if result is None:
-                raise CommandError("Device command unconfirmed or rejected; query status before retrying")
+                raise CommandError("The airfryer rejected the command")
+            return True
+        self._check_appliance_online()
+        if not self._mqtt.has_cooking_control_port():
+            await asyncio.to_thread(self._mqtt.wake_airfryer)
+            deadline = asyncio.get_running_loop().time() + 10
+            while not self._mqtt.has_cooking_control_port():
+                if asyncio.get_running_loop().time() >= deadline:
+                    raise CommandError("Device did not advertise a cooking control port")
+                await asyncio.sleep(0.1)
+        # A pending background read would compete with the write for the NCP.
+        self._mqtt._cancel_port_queue()
+        accepted, code, name = await asyncio.to_thread(
+            self._mqtt.send_port_command_and_wait,
+            "recipe_control" if recipe else "control", "setPort", properties, WRITE_ACK_TIMEOUT)
+        if accepted:
+            return True
+        if code is None and name == "timeout":
+            _LOGGER.debug("Write %s was not acknowledged; confirming from status", properties)
+            return False
+        raise CommandError(f"The airfryer refused the command: {name} ({code})")
 
-    async def _wait_state(self, expected: set[str], timeout: float = 15) -> Status:
-        deadline = asyncio.get_running_loop().time() + timeout
+    async def _wait_for(self, predicate: Callable[[Status], bool], after: int, what: str, *,
+                        acknowledged: bool = True, timeout: float | None = None) -> Status:
+        """Wait until an observation newer than revision `after` satisfies `predicate`.
+
+        Observations pushed by the appliance count immediately; otherwise the
+        status port is re-read every CONFIRM_READ_INTERVAL seconds.
+        """
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + (CONFIRM_TIMEOUT if timeout is None else timeout)
+        if self._mqtt and self._revision == after:
+            await self._await_observation(after, PUSH_GRACE)
         while True:
-            status = await self.status()
-            if status.error:
-                raise CommandError(f"Appliance reports error {status.error}")
-            if status.state in expected:
-                return status
-            if asyncio.get_running_loop().time() >= deadline:
-                raise CommandError(f"Command acknowledged but state is {status.state}; expected {sorted(expected)}")
-            await asyncio.sleep(0.5)
+            latest = self._latest
+            if self._revision > after and latest is not None:
+                if latest.error:
+                    raise CommandError(f"Appliance reports error {latest.error}")
+                if predicate(latest):
+                    return latest
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                state = latest.state if latest else "unknown"
+                hint = "" if acknowledged else " (the command was not acknowledged)"
+                raise CommandError(f"{what}{hint}; the airfryer reports {state}")
+            if self._mqtt:
+                self._check_mqtt()
+                revision = self._revision
+                await asyncio.to_thread(self._request_read)
+                await self._await_observation(revision, min(CONFIRM_READ_INTERVAL, remaining))
+            else:
+                await asyncio.sleep(min(0.5, remaining))
+                await self._local_read()
+
+    async def _send(self, properties: dict[str, Any], predicate: Callable[[Status], bool], what: str, *,
+                    recipe: bool = False, timeout: float | None = None) -> Status:
+        """Write and wait for the appliance to report the result."""
+        revision = self._revision
+        acknowledged = await self._write(properties, recipe=recipe)
+        return await self._wait_for(predicate, revision, what, acknowledged=acknowledged, timeout=timeout)
+
+    # -- commands ----------------------------------------------------------
 
     async def configure(self, temperature: int, seconds: int, *,
                         fahrenheit: bool = False, preset: int = 0,
                         recipe_id: str | None = None) -> Status:
         settings = cooking_settings(temperature, seconds, fahrenheit, preset)
         async with self._operation_lock:
-            return await self._configure(settings, recipe_id)
+            return await self._configure(await self.status(), settings, recipe_id)
 
-    async def _configure(self, settings: dict[str, Any], recipe_id: str | None = None) -> Status:
-        state = await self.status()
-        if state.state in {"cooking", "pause"}:
-            raise CommandError("Use update_settings for an active or paused cook")
+    async def _configure(self, state: Status, settings: dict[str, Any],
+                         recipe_id: str | None = None) -> Status:
+        if recipe_id is not None and not recipe_id:
+            raise ValueError("recipe_id cannot be empty")
+        if state.state in ACTIVE_STATES:
+            raise CommandError("A cook is already running; stop it first or change its settings")
         if state.error:
             raise CommandError(f"Appliance reports error {state.error}")
-        if self._mqtt and state.state == "standby":
-            await self._write({"status": "idle"})
-            await self._wait_state({"idle"})
+        # Settings are written straight from standby: the HD9285 acknowledges
+        # a {"status": "idle"} write but stays in standby, while a setting
+        # write switches it on directly.
         data = {**settings, "status": "setting"}
         if recipe_id is not None:
-            if not recipe_id:
-                raise ValueError("recipe_id cannot be empty")
             data.update(recipe_id=recipe_id, step_id="")
             if self._mqtt:
                 data.pop("preset")
-        await self._write(data, recipe=recipe_id is not None)
-        state = await self._wait_state({"setting"})
-        # Do not start on previously configured settings after a silently ignored write.
-        for name in ("temp", "time", "temp_unit"):
-            if state.raw.get(name) != settings[name]:
-                raise CommandError(f"Device did not confirm configured {name}; cooking was not started")
-        if recipe_id is None and state.preset != settings["preset"]:
-            raise CommandError("Device did not confirm selected preset; cooking was not started")
-        return state
+
+        def configured(status: Status) -> bool:
+            # Do not start on previously configured settings after a silently ignored write.
+            return (status.state == "setting"
+                    and all(status.raw.get(name) == settings[name] for name in ("temp", "time", "temp_unit"))
+                    and (recipe_id is not None or status.preset == settings["preset"]))
+
+        return await self._send(data, configured, "The airfryer did not take the cooking settings",
+                                recipe=recipe_id is not None, timeout=10)
 
     async def start_cooking(self, temperature: int, seconds: int, *,
                             fahrenheit: bool = False, preset: int = 0,
                             recipe_id: str | None = None) -> Status:
         settings = cooking_settings(temperature, seconds, fahrenheit, preset)
         async with self._operation_lock:
-            state = await self._configure(settings, recipe_id)
+            state = await self.status()
+            if state.drawer_open and state.state not in ACTIVE_STATES:
+                raise CommandError("The drawer is open; close it and try again")
+            state = await self._configure(state, settings, recipe_id)
             if state.drawer_open is not False:
-                raise CommandError("Drawer closure is not confirmed; cooking was not started")
-            await self._write({"status": "cooking"})
-            return await self._wait_state({"cooking"})
+                raise CommandError("The drawer is open; close it and try again")
+            return await self._send({"status": "cooking"}, lambda s: s.state == "cooking",
+                                    "The airfryer did not start cooking")
 
     async def pause(self) -> Status:
         async with self._operation_lock:
-            await self.status()  # Wakes a parked FUSION controller first.
-            await self._write({"status": "pause"})
-            return await self._wait_state({"pause"})
+            state = await self.status()
+            if state.state == "pause":
+                return state
+            if state.state != "cooking":
+                raise CommandError("Nothing is cooking")
+            return await self._send({"status": "pause"}, lambda s: s.state == "pause",
+                                    "The airfryer did not pause")
 
     async def resume(self) -> Status:
         async with self._operation_lock:
             state = await self.status()
-            if state.state != "pause" or state.drawer_open is not False:
-                raise CommandError("Resume requires a paused cook and a confirmed closed drawer")
+            if state.state == "cooking":
+                return state
+            if state.state != "pause":
+                raise CommandError("Only a paused cook can be resumed")
+            if state.drawer_open is not False:
+                raise CommandError("The drawer is open; close it and try again")
             if state.error:
                 raise CommandError(f"Appliance reports error {state.error}")
-            await self._write({"status": "cooking"})
-            return await self._wait_state({"cooking"})
+            return await self._send({"status": "cooking"}, lambda s: s.state == "cooking",
+                                    "The airfryer did not resume")
 
     async def stop(self) -> Status:
         async with self._operation_lock:
-            await self.status()  # Wakes a parked FUSION controller first.
-            await self._write({"status": "standby"})
-            return await self._wait_state({"standby"})
+            # A parked controller is already off; do not wake it just to stop.
+            state = await self.status(wake=False)
+            if state.state == "standby":
+                return state
+            if state.source == "shadow":
+                state = await self.status()
+                if state.state == "standby":
+                    return state
+            return await self._send({"status": "standby"}, lambda s: s.state == "standby",
+                                    "The airfryer did not stop")
 
     async def update_settings(self, *, temperature: int | None = None,
                               seconds: int | None = None,
                               remaining_seconds: int | None = None) -> Status:
+        if temperature is None and seconds is None and remaining_seconds is None:
+            raise ValueError("Provide temperature, seconds, or remaining_seconds")
+        if seconds is not None and remaining_seconds is not None:
+            raise ValueError("Choose total duration or remaining duration, not both")
+        if remaining_seconds is not None and self._mqtt:
+            # The SPECTRE FUSION Control port has no cur_time property;
+            # writing it is refused with NCP port_error (8).
+            raise ValueError("Over the cloud connection only the total cook time can be changed, "
+                             "not the remaining time")
         async with self._operation_lock:
             state = await self.status()
+            if state.state not in ACTIVE_STATES:
+                raise CommandError("Nothing is cooking; the new settings apply when you start")
             if state.fahrenheit is None:
                 raise CommandError("Device temperature unit is unknown")
-            if temperature is None and seconds is None and remaining_seconds is None:
-                raise ValueError("Provide temperature, seconds, or remaining_seconds")
-            if seconds is not None and remaining_seconds is not None:
-                raise ValueError("Choose total duration or remaining duration, not both")
-            if remaining_seconds is not None and self._mqtt:
-                # The SPECTRE FUSION Control port has no cur_time property;
-                # writing it is refused with NCP port_error (8).
-                raise ValueError("Over the cloud connection only the total cook time can be changed, "
-                                 "not the remaining time")
             validated = cooking_settings(
                 temperature if temperature is not None else state.temperature,
                 seconds if seconds is not None else state.duration_seconds,
@@ -456,19 +627,19 @@ class Airfryer:
                 cooking_settings(state.temperature, remaining_seconds, state.fahrenheit, state.preset or 0)
                 data["cur_time"] = remaining_seconds
             written_at = time.monotonic()
-            await self._write(data)
-            updated = await self.status()
-            elapsed = math.ceil(time.monotonic() - written_at) + 1
-            mismatch = any(
-                not (type(updated.raw.get(key)) is int
-                     and max(0, value - elapsed) <= updated.raw[key] <= value)
-                if key == "cur_time" and updated.state == "cooking"
-                else updated.raw.get(key) != value
-                for key, value in data.items()
-            )
-            if mismatch:
-                raise CommandError("Updated settings were acknowledged but not confirmed by status")
-            return updated
+
+            def applied(status: Status) -> bool:
+                elapsed = math.ceil(time.monotonic() - written_at) + 1
+                for key, value in data.items():
+                    reported = status.raw.get(key)
+                    if key == "cur_time" and status.state == "cooking":
+                        if not (type(reported) is int and max(0, value - elapsed) <= reported <= value):
+                            return False
+                    elif reported != value:
+                        return False
+                return True
+
+            return await self._send(data, applied, "The airfryer did not apply the new settings", timeout=10)
 
     async def keep_warm(self, seconds: int = 1800) -> Status:
         return await self.start_cooking(80, seconds, preset=8)
@@ -490,8 +661,8 @@ class Airfryer:
         async for state in self.watch(interval):
             if state.error:
                 raise CommandError(f"Appliance reports error {state.error}")
-            observed_active |= state.state in {"cooking", "pause"}
-            if observed_active and state.state in {"finish", "standby"}:
+            observed_active |= state.state in ACTIVE_STATES
+            if observed_active and state.state in {"finish", "standby", "idle"}:
                 return state
             if time.monotonic() - started >= timeout:
                 raise TimeoutError("Cooking monitor timed out; cooking was not stopped")

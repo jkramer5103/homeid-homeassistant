@@ -9,7 +9,6 @@ from homeassistant.components.button import ButtonEntity, ButtonEntityDescriptio
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import KEEP_WARM_MAX_SECONDS, PRESET_IDS
 from .coordinator import HomeIDConfigEntry, HomeIDCoordinator, PendingSettings
 from .entity import HomeIDEntity
 from .homeid import Airfryer, Status
@@ -17,11 +16,8 @@ from .homeid import Airfryer, Status
 
 def start_action(pending: PendingSettings) -> Callable[[Airfryer], Awaitable[Status]]:
     """Start a cook from the staged settings (always in Celsius)."""
-    settings = PendingSettings(pending.temperature, pending.seconds, pending.preset)
-    if settings.preset == PRESET_IDS["keep_warm"]:
-        return lambda fryer: fryer.keep_warm(min(settings.seconds, KEEP_WARM_MAX_SECONDS))
-    return lambda fryer: fryer.start_cooking(
-        settings.temperature, settings.seconds, preset=settings.preset)
+    settings = PendingSettings(pending.temperature, pending.seconds)
+    return lambda fryer: fryer.start_cooking(settings.temperature, settings.seconds)
 
 
 @dataclass(frozen=True, kw_only=True)

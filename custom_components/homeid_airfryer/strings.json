@@ -60,19 +60,6 @@
         "fusion": "Cloud (FUSION)",
         "local": "Local network"
       }
-    },
-    "preset": {
-      "options": {
-        "manual": "Manual",
-        "frozen_snacks": "Frozen snacks",
-        "fresh_fries": "Fresh fries",
-        "chicken_drumsticks": "Chicken drumsticks",
-        "fish": "Fish",
-        "cake": "Cake",
-        "meat_chops": "Meat chops",
-        "vegetables": "Vegetables",
-        "keep_warm": "Keep warm"
-      }
     }
   },
   "entity": {
@@ -109,22 +96,6 @@
         "name": "Cook time"
       }
     },
-    "select": {
-      "program_select": {
-        "name": "Program",
-        "state": {
-          "manual": "Manual",
-          "frozen_snacks": "Frozen snacks",
-          "fresh_fries": "Fresh fries",
-          "chicken_drumsticks": "Chicken drumsticks",
-          "fish": "Fish",
-          "cake": "Cake",
-          "meat_chops": "Meat chops",
-          "vegetables": "Vegetables",
-          "keep_warm": "Keep warm"
-        }
-      }
-    },
     "sensor": {
       "state": {
         "name": "State",
@@ -141,26 +112,14 @@
       "remaining_time": {
         "name": "Remaining time"
       },
+      "finish_time": {
+        "name": "Finish time"
+      },
       "cook_time": {
         "name": "Total cook time"
       },
       "target_temperature": {
         "name": "Target temperature"
-      },
-      "program": {
-        "name": "Active program",
-        "state": {
-          "manual": "Manual",
-          "frozen_snacks": "Frozen snacks",
-          "fresh_fries": "Fresh fries",
-          "chicken_drumsticks": "Chicken drumsticks",
-          "fish": "Fish",
-          "cake": "Cake",
-          "meat_chops": "Meat chops",
-          "vegetables": "Vegetables",
-          "keep_warm": "Keep warm",
-          "custom": "Custom"
-        }
       },
       "error_code": {
         "name": "Error code"
@@ -173,36 +132,60 @@
     },
     "nothing_to_update": {
       "message": "Provide a temperature, duration, or remaining time."
+    },
+    "busy": {
+      "message": "The airfryer is still carrying out the previous command. Wait for it to finish."
+    },
+    "command_failed": {
+      "message": "Airfryer command failed: {error}"
+    },
+    "cloud_error": {
+      "message": "HomeID cloud error: {error}"
+    },
+    "not_cooking": {
+      "message": "Nothing is cooking."
+    },
+    "time_out_of_range": {
+      "message": "The cook time must stay between 1 and 60 minutes."
+    },
+    "temperature_required": {
+      "message": "Give a temperature, or choose a saved preset."
+    },
+    "duration_required": {
+      "message": "Give a duration, or choose a saved preset."
+    },
+    "preset_not_found": {
+      "message": "There is no saved preset called \"{preset}\"."
     }
   },
   "services": {
     "start_cooking": {
       "name": "Start cooking",
-      "description": "Configure the airfryer and start cooking. The drawer must be closed; the start is confirmed by the appliance.",
+      "description": "Start cooking. A saved preset fills in its temperature and time; give either to override it. The drawer must be closed.",
       "fields": {
         "device_id": {
           "name": "Device",
           "description": "The airfryer to control."
         },
+        "preset": {
+          "name": "Preset",
+          "description": "Name of a preset saved on the airfryer card."
+        },
         "temperature": {
           "name": "Temperature",
-          "description": "40–200 °C, or 104–400 °F when Fahrenheit is enabled."
+          "description": "40–200 °C (104–400 °F with Fahrenheit). Defaults to the preset's temperature."
         },
         "duration": {
           "name": "Duration",
-          "description": "Cook time, 1 to 60 minutes."
+          "description": "Cook time, 1 to 60 minutes. Defaults to the preset's time."
         },
         "fahrenheit": {
           "name": "Fahrenheit",
           "description": "Interpret the temperature in °F."
         },
-        "preset": {
-          "name": "Program",
-          "description": "Built-in program. Temperature and duration still apply."
-        },
         "recipe_id": {
-          "name": "Custom preset ID",
-          "description": "Optional HomeID custom preset short ID."
+          "name": "HomeID recipe ID",
+          "description": "Optional HomeID app recipe short ID."
         }
       }
     },
@@ -228,9 +211,39 @@
         }
       }
     },
-    "keep_warm": {
-      "name": "Keep warm",
-      "description": "Start keep warm at 80 °C for up to 30 minutes.",
+    "pause": {
+      "name": "Pause",
+      "description": "Pause the running cook.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "The airfryer to control."
+        }
+      }
+    },
+    "resume": {
+      "name": "Resume",
+      "description": "Resume a paused cook. The drawer must be closed.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "The airfryer to control."
+        }
+      }
+    },
+    "stop": {
+      "name": "Stop",
+      "description": "Stop cooking and switch the airfryer off.",
+      "fields": {
+        "device_id": {
+          "name": "Device",
+          "description": "The airfryer to control."
+        }
+      }
+    },
+    "add_time": {
+      "name": "Add time",
+      "description": "Extend the running cook, or shorten it with a negative duration.",
       "fields": {
         "device_id": {
           "name": "Device",
@@ -238,7 +251,7 @@
         },
         "duration": {
           "name": "Duration",
-          "description": "1 to 30 minutes."
+          "description": "Time to add, for example 00:01:00. Use a minus sign to remove time."
         }
       }
     }

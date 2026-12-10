@@ -136,7 +136,9 @@ _NCP_STATUS_BUSY = 1
 # serialized: one in flight at a time, a gap between sends, and bounded retries
 # for a port that answers busy.
 _PORT_SEND_GAP = 1.0  # seconds between consecutive getPort sends
-_PORT_BUSY_RETRY_DELAY = 3.0  # seconds before retrying a port that answered busy
+# homeid-python: 1 s (was 3 s). A SPECTRE airfryer is busy only for the moment
+# it spends answering another request, so a long back-off just delays reads.
+_PORT_BUSY_RETRY_DELAY = 1.0  # seconds before retrying a port that answered busy
 _PORT_BUSY_RETRY_LIMIT = 3  # busy replies for a port before deferring to next round
 # from_ncp is subscribed QoS0, so a reply can be lost. This bounds how long a
 # lost reply stalls the queue before the next port is tried; kept short so a
@@ -264,6 +266,13 @@ class PhilipsMQTTClient:
         self._inflight_since: float = 0.0
         self._port_busy_counts: dict[str, int] = {}
         self._pump_timer: threading.Timer | None = None
+        # homeid-python: the NCP answers a request that arrives within about a
+        # second of the previous one with busy, so every read is paced off the
+        # last NCP request of any kind, not only off the previous queued read.
+        self._last_request_at: float = 0.0
+        # cid of our outstanding getAllPorts, so a busy echo of it is retried.
+        self._getallports_cid: str | None = None
+        self._getallports_busy = 0
         # Writes waiting on their reply, by cid. Unlike the read queue above
         # several can be outstanding, and each is released by its own reply.
         self._pending_writes: dict[str, tuple[threading.Event, dict[str, Any]]] = {}
@@ -610,8 +619,16 @@ class PhilipsMQTTClient:
         use getAllPorts to discover what the device supports, then
         getPort for each discovered port.
         """
-        self.send_port_command("", command_name="getAllPorts")
+        cid = self.send_port_command("", command_name="getAllPorts")
+        with self._lock:
+            self._getallports_cid = cid
         _LOGGER.debug("Sent getAllPorts for %s", self._device.thing_name)
+
+    def _retry_getallports(self) -> None:
+        with self._lock:
+            if self._getallports_cid is None:
+                return
+        self._request_port_data()
 
     def refresh_port_data(self) -> None:
         """Re-request data from previously discovered ports.
@@ -683,6 +700,10 @@ class PhilipsMQTTClient:
                 self._inflight_cid = None
             if not self._port_queue:
                 return
+            wait = _PORT_SEND_GAP - (time.monotonic() - self._last_request_at)
+            if wait > 0:
+                self._arm_pump_timer_locked(wait)
+                return
             port = self._port_queue.popleft()
             self._inflight_port = port
             self._inflight_cid = None
@@ -752,7 +773,11 @@ class PhilipsMQTTClient:
             # that does not match the read we are waiting on. Either way it is
             # not our in-flight reply, so leave the queue untouched and let the
             # real reply (or the safety timeout) advance it.
-            if reply_type is not None and reply_type != "response":
+            ours = reply_cid is not None and reply_cid == self._inflight_cid
+            # homeid-python: a busy refusal comes back as an echo of the
+            # command (type "command") under our cid; it must still advance
+            # and retry the queue, or the read stalls until the safety timeout.
+            if not ours and reply_type is not None and reply_type != "response":
                 return
             if (
                 reply_cid is not None
@@ -869,6 +894,7 @@ class PhilipsMQTTClient:
         if data is not None:
             payload["data"] = data
 
+        self._last_request_at = time.monotonic()
         self._client.publish(
             self._topics["to_ncp"],
             payload=json.dumps(payload),
@@ -902,6 +928,10 @@ class PhilipsMQTTClient:
         """
         retries = 0
         while True:
+            # homeid-python: a write sent right behind a read is refused busy.
+            wait = _PORT_SEND_GAP - (time.monotonic() - self._last_request_at)
+            if wait > 0 and self._stop.wait(wait):
+                return False, None, "not_connected"
             result = self._send_and_wait(port_name, command_name, properties, timeout)
             if result[1] != _NCP_STATUS_BUSY or retries == _WRITE_BUSY_RETRY_LIMIT:
                 return result
@@ -1167,8 +1197,26 @@ class PhilipsMQTTClient:
                 result["status"] = status
                 event.set()
 
+        if command == "getAllPorts" and status == _NCP_STATUS_BUSY:
+            with self._lock:
+                ours = reply_cid is not None and reply_cid == self._getallports_cid
+                if ours:
+                    self._getallports_busy += 1
+                    retry = self._getallports_busy <= _PORT_BUSY_RETRY_LIMIT
+                    if not retry:
+                        self._getallports_cid = None
+            if ours and retry:
+                _LOGGER.debug("getAllPorts answered busy; asking again")
+                timer = threading.Timer(_PORT_SEND_GAP, self._retry_getallports)
+                timer.daemon = True
+                timer.start()
+            return
+
         # Handle getAllPorts response: send getPort for each discovered port
         if command == "getAllPorts" and status == 0:
+            with self._lock:
+                self._getallports_cid = None
+                self._getallports_busy = 0
             ports_data = payload.get("data", [])
             if isinstance(ports_data, list):
                 read_ports = []

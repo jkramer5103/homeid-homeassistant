@@ -59,6 +59,23 @@ class FakeAirfryer:
 
     connected = True
 
+    def add_listener(self, listener):
+        self.listeners = [*getattr(self, "listeners", []), listener]
+        return lambda: None
+
+    def push(self, status: Status) -> None:
+        """Simulate an observation pushed by the appliance."""
+        FakeAirfryer.status_value = status
+        for listener in getattr(self, "listeners", []):
+            listener(status)
+
+    @property
+    def latest(self) -> Status:
+        return FakeAirfryer.status_value
+
+    async def maintain(self) -> None:
+        return None
+
     async def status(self, *, wake: bool = True) -> Status:
         if FakeAirfryer.fail_with:
             raise FakeAirfryer.fail_with

@@ -8,7 +8,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import ACTIVE_STATES, MAX_SECONDS, MAX_TEMP_C, MIN_SECONDS, MIN_TEMP_C
+from .const import MAX_SECONDS, MAX_TEMP_C, MIN_SECONDS, MIN_TEMP_C
 from .coordinator import HomeIDConfigEntry, HomeIDCoordinator
 from .entity import HomeIDEntity
 
@@ -35,7 +35,7 @@ class _SetpointNumber(HomeIDEntity, RestoreNumber):
 
     @property
     def _active(self) -> bool:
-        return self.coordinator.data is not None and self.coordinator.data.state in ACTIVE_STATES
+        return self.coordinator.active
 
     @property
     def available(self) -> bool:
@@ -66,6 +66,10 @@ class TemperatureNumber(_SetpointNumber):
 
     @property
     def native_value(self) -> int:
+        # During a cook this shows what the appliance is actually doing.
+        status = self.coordinator.data
+        if self._active and status.temperature is not None:
+            return round((status.temperature - 32) * 5 / 9) if status.fahrenheit else status.temperature
         return self.coordinator.pending.temperature
 
     async def async_set_native_value(self, value: float) -> None:
@@ -75,7 +79,7 @@ class TemperatureNumber(_SetpointNumber):
                 lambda fryer: fryer.update_settings(
                     temperature=celsius_to_device(self.coordinator, temperature)))
         self.coordinator.pending.temperature = temperature
-        self.async_write_ha_state()
+        self.coordinator.async_update_listeners()
 
 
 class CookTimeNumber(_SetpointNumber):
@@ -101,6 +105,12 @@ class CookTimeNumber(_SetpointNumber):
 
     @property
     def native_value(self) -> int:
+        status = self.coordinator.data
+        if self._active:
+            # Cloud edits the total time; locally the countdown is edited.
+            seconds = status.duration_seconds if self.coordinator.is_cloud else status.remaining_seconds
+            if seconds is not None:
+                return max(1, round(seconds / 60))
         return self.coordinator.pending.seconds // 60
 
     async def async_set_native_value(self, value: float) -> None:
@@ -115,4 +125,4 @@ class CookTimeNumber(_SetpointNumber):
                 await self.coordinator.async_command(
                     lambda fryer: fryer.update_settings(remaining_seconds=seconds))
         self.coordinator.pending.seconds = seconds
-        self.async_write_ha_state()
+        self.coordinator.async_update_listeners()
