@@ -238,6 +238,11 @@ class Airfryer:
                 _LOGGER.exception("Status listener failed")
 
     @property
+    def recent_messages(self) -> list[dict[str, Any]]:
+        """Recent cloud traffic with the appliance, oldest first (empty locally)."""
+        return list(self._mqtt.message_log) if self._mqtt else []
+
+    @property
     def latest(self) -> Status | None:
         """The most recent appliance observation, if any."""
         return self._latest

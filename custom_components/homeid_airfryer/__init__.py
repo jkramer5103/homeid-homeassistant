@@ -10,6 +10,7 @@ from homeassistant.const import ATTR_DEVICE_ID, Platform
 from homeassistant.core import HomeAssistant, ServiceCall, ServiceResponse, SupportsResponse
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv, device_registry as dr, entity_registry as er
+from homeassistant.helpers.event import async_track_time_interval
 from homeassistant.helpers.typing import ConfigType
 
 from .const import (
@@ -31,7 +32,7 @@ from .const import (
     SERVICE_STOP,
     SERVICE_UPDATE_SETTINGS,
 )
-from .coordinator import HomeIDConfigEntry, HomeIDCoordinator
+from .coordinator import MAINTENANCE_INTERVAL, HomeIDConfigEntry, HomeIDCoordinator
 from .frontend import async_register_card
 from .homeid import Airfryer, Status
 from .presets import async_setup_presets, presets
@@ -126,10 +127,11 @@ def _status_response(status: Status) -> dict[str, Any]:
 def _coordinator(hass: HomeAssistant, call: ServiceCall) -> HomeIDCoordinator:
     device = dr.async_get(hass).async_get(call.data[ATTR_DEVICE_ID])
     if device is not None:
-        for entry_id in device.config_entries:
-            entry = hass.config_entries.async_get_entry(entry_id)
-            if entry is not None and entry.domain == DOMAIN and hasattr(entry, "runtime_data"):
-                return entry.runtime_data
+        # Matched by identifier: DeviceEntry.config_entries is deprecated.
+        for entry in hass.config_entries.async_entries(DOMAIN):
+            coordinator = getattr(entry, "runtime_data", None)
+            if coordinator is not None and (DOMAIN, coordinator.config.device_id) in device.identifiers:
+                return coordinator
     raise ServiceValidationError(
         translation_domain=DOMAIN, translation_key="device_not_found")
 
@@ -195,6 +197,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: HomeIDConfigEntry) -> bo
     coordinator = HomeIDCoordinator(hass, entry)
     await coordinator.async_config_entry_first_refresh()
     entry.runtime_data = coordinator
+    if coordinator.is_cloud:
+        entry.async_on_unload(async_track_time_interval(
+            hass, coordinator.async_maintain, MAINTENANCE_INTERVAL, name="homeid_airfryer session renewal"))
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
     return True
 

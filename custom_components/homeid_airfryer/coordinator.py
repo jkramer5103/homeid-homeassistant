@@ -39,6 +39,12 @@ type HomeIDConfigEntry = ConfigEntry[HomeIDCoordinator]
 # A finish-time estimate that moves less than this is jitter from the
 # observation timing, not a real change; keeping it stable avoids state churn.
 FINISH_TIME_TOLERANCE = timedelta(seconds=5)
+# The cloud session is renewed on its own timer: during a cook the appliance
+# pushes every second, which keeps postponing the poll.
+MAINTENANCE_INTERVAL = timedelta(seconds=60)
+# A dropped cloud session usually reconnects within seconds; until then the
+# last known state is kept instead of flagging the entities unavailable.
+RECONNECT_GRACE = timedelta(seconds=90)
 
 
 @dataclass
@@ -86,6 +92,7 @@ class HomeIDCoordinator(DataUpdateCoordinator[Status]):
         self._client: Airfryer | None = None
         self._connect_lock = asyncio.Lock()
         self._command_lock = asyncio.Lock()
+        self._disconnected_since: datetime | None = None
 
     @property
     def is_cloud(self) -> bool:
@@ -130,6 +137,21 @@ class HomeIDCoordinator(DataUpdateCoordinator[Status]):
                 await client.close()
             except Exception:  # closing must never raise
                 _LOGGER.debug("Error while closing HomeID client", exc_info=True)
+
+    async def async_maintain(self, _now: datetime | None = None) -> None:
+        """Renew the cloud session before it expires; runs every minute."""
+        client = self._client
+        if client is None:
+            return
+        try:
+            await client.maintain()
+        except Exception:
+            _LOGGER.debug("Cloud session renewal failed", exc_info=True)
+
+    @property
+    def recent_messages(self) -> list[dict[str, Any]]:
+        """Recent cloud traffic with the appliance, for diagnostics."""
+        return self._client.recent_messages if self._client else []
 
     async def async_shutdown(self) -> None:
         """Close connections when the entry unloads."""
@@ -179,7 +201,9 @@ class HomeIDCoordinator(DataUpdateCoordinator[Status]):
             await client.maintain()
             # Polling must not wake a sleeping appliance; a sleeping one is
             # reported from the cloud shadow.
-            return self._accept(await client.status(wake=False))
+            status = self._accept(await client.status(wake=False))
+            self._disconnected_since = None
+            return status
         except CloudConnectionError as err:
             await self._drop_client()
             raise UpdateFailed(f"HomeID cloud unreachable: {err}") from err
@@ -187,12 +211,30 @@ class HomeIDCoordinator(DataUpdateCoordinator[Status]):
             await self._drop_client()
             raise ConfigEntryAuthFailed(str(err)) from err
         except (CommandError, aiohttp.ClientError, OSError, TimeoutError) as err:
+            if self._reconnecting(err):
+                _LOGGER.debug("Cloud session is reconnecting; keeping the last state: %s", err)
+                return self.data
             # A missed reply on a live MQTT session is not a broken connection;
             # reconnecting would only add another busy port discovery.
             if not isinstance(err, CommandError) or not self._client or not self._client.connected:
                 await self._drop_client()
             message = "network request failed" if isinstance(err, aiohttp.ClientError) else str(err)
             raise UpdateFailed(f"Airfryer unavailable: {message}") from err
+
+    def _reconnecting(self, err: Exception) -> bool:
+        """Whether a failure is a cloud session that is still within its reconnect grace."""
+        client = self._client
+        if (not isinstance(err, CommandError) or client is None or client.connected
+                or self.data is None or not self.is_cloud):
+            self._disconnected_since = None
+            return False
+        now = dt_util.utcnow()
+        if self._disconnected_since is None:
+            self._disconnected_since = now
+        if now - self._disconnected_since < RECONNECT_GRACE:
+            return True
+        self._disconnected_since = None
+        return False
 
     # -- commands ------------------------------------------------------------
 

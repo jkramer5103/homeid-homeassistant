@@ -47,6 +47,9 @@ if TYPE_CHECKING:
     import paho.mqtt.client as mqtt
 
 # NCP port name → local API port name (entities use local API names)
+# Appliance messages kept for diagnostics: a few minutes around a problem.
+_MESSAGE_LOG_SIZE = 300
+
 _NCP_PORT_MAP: dict[str, str] = {
     # Airfryer status ports (APK VenusStatusPortKt / SpectreStatusPortKt)
     "Status": "airfryer",  # SPECTRE (HD928x) + Venus 1 (HD987x)
@@ -245,6 +248,9 @@ class PhilipsMQTTClient:
         self._airfryer_revision = 0
         self._state_callback: Callable[[LocalDeviceState], None] | None = None
         self._lock = threading.Lock()
+        # Recent appliance traffic (both directions), for diagnostics. Only
+        # command/port payloads are kept: they carry no account identifiers.
+        self.message_log: deque[dict[str, Any]] = deque(maxlen=_MESSAGE_LOG_SIZE)
         self._discovered_ports: list[str] = []  # NCP read port names from getAllPorts
         self._shadow_revision = 0
         self._discovered_write_ports: list[str] = []  # NCP write port names
@@ -895,6 +901,7 @@ class PhilipsMQTTClient:
             payload["data"] = data
 
         self._last_request_at = time.monotonic()
+        self._record("sent", payload)
         self._client.publish(
             self._topics["to_ncp"],
             payload=json.dumps(payload),
@@ -1133,11 +1140,19 @@ class PhilipsMQTTClient:
             ):
                 self._handle_shadow(payload)
             elif msg.topic == self._topics["from_ncp"]:
+                self._record("received", payload)
                 self._handle_ncp_response(payload)
             elif "rejected" in msg.topic:
                 _LOGGER.warning("Shadow request rejected: %s", payload)
         except Exception:
             _LOGGER.exception("Error handling MQTT message on %s", msg.topic)
+
+    def _record(self, direction: str, payload: dict[str, Any]) -> None:
+        self.message_log.append({
+            "at": datetime.now(tz=UTC).isoformat(timespec="milliseconds"),
+            "direction": direction,
+            **{key: payload[key] for key in ("type", "cn", "cid", "status", "data") if key in payload},
+        })
 
     def _handle_shadow(self, payload: dict[str, Any]) -> None:
         """Parse shadow document and update device state."""

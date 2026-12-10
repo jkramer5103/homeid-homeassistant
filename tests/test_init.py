@@ -73,6 +73,39 @@ async def test_missed_poll_keeps_live_connection(hass, fake_airfryer, config_ent
     assert hass.states.get("sensor.airfryer_state").state == "idle"
 
 
+async def test_cloud_reconnect_keeps_last_state_briefly(hass, fake_airfryer, config_entry, freezer):
+    await _setup(hass, config_entry)
+    coordinator = config_entry.runtime_data
+    client = fake_airfryer.instances[-1]
+    client.connected = False
+    fake_airfryer.fail_with = CommandError("Cloud connection is down; reconnecting")
+    await coordinator.async_refresh()
+    assert hass.states.get("sensor.airfryer_state").state == "idle"
+    assert not client.closed
+    # Still down after the grace period: report it and start over.
+    freezer.tick(120)
+    await coordinator.async_refresh()
+    assert hass.states.get("sensor.airfryer_state").state == "unavailable"
+    assert client.closed
+
+
+async def test_session_is_renewed_on_its_own_timer(hass, fake_airfryer, config_entry, freezer):
+    from pytest_homeassistant_custom_component.common import async_fire_time_changed
+
+    from homeassistant.util import dt as dt_util
+
+    await _setup(hass, config_entry)
+    client = fake_airfryer.instances[-1]
+    before = getattr(client, "maintained", 0)
+    # Pushes keep postponing the poll during a cook; renewal must still run.
+    for _ in range(30):
+        freezer.tick(5)
+        client.push(make_status(status="cooking", cur_time=600))
+        async_fire_time_changed(hass, dt_util.utcnow())
+        await hass.async_block_till_done()
+    assert client.maintained - before >= 2
+
+
 async def test_sleeping_appliance_reports_shadow_state(hass, fake_airfryer, config_entry):
     fake_airfryer.status_value = Status(
         state="standby", temperature=None, fahrenheit=None, duration_seconds=None,
@@ -156,6 +189,7 @@ async def test_diagnostics_redact_credentials(hass, fake_airfryer, config_entry)
     assert "refresh-1" not in text and "user@example.com" not in text and "ext-123" not in text
     assert result["entry"]["device"]["transport"] == "fusion"
     assert result["status"]["state"] == "idle"
+    assert result["recent_messages"] == [{"direction": "received", "cn": "updatePort"}]
 
 
 async def test_timer_reads_zero_when_not_cooking(hass, fake_airfryer, config_entry):

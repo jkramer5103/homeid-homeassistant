@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+import json
 import time
 from typing import Any
 
@@ -217,3 +218,23 @@ async def test_fresh_pushed_state_skips_the_read_before_a_command(fryer):
     assert (await client.stop()).state == "standby"
     assert appliance.reads == reads
     assert time.monotonic() - started < 1
+
+
+def test_appliance_traffic_is_kept_for_diagnostics():
+    from types import SimpleNamespace
+
+    from custom_components.homeid_airfryer.homeid._vendor.mqtt_api import FusionDeviceInfo, PhilipsMQTTClient
+
+    mqtt = PhilipsMQTTClient(FusionDeviceInfo("da-thing", "ext", "da", "host", "rest"))
+    push = {"ct": "ncp", "type": "event", "cid": "0", "cn": "updatePort", "status": 0,
+            "data": {"portName": "Status", "properties": {"status": "standby"}}}
+    message = SimpleNamespace(topic=mqtt._topics["from_ncp"], payload=json.dumps(push).encode())
+    try:
+        for _ in range(400):
+            mqtt._on_message(None, None, message)
+        assert len(mqtt.message_log) == 300
+        entry = mqtt.message_log[-1]
+        assert entry["direction"] == "received" and entry["data"]["properties"] == {"status": "standby"}
+        assert "da-thing" not in repr(list(mqtt.message_log))
+    finally:
+        mqtt._cancel_port_queue()

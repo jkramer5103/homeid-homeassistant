@@ -73,8 +73,10 @@ class FakeAirfryer:
     def latest(self) -> Status:
         return FakeAirfryer.status_value
 
+    recent_messages: ClassVar[list[dict]] = [{"direction": "received", "cn": "updatePort"}]
+
     async def maintain(self) -> None:
-        return None
+        self.maintained = getattr(self, "maintained", 0) + 1
 
     async def status(self, *, wake: bool = True) -> Status:
         if FakeAirfryer.fail_with:

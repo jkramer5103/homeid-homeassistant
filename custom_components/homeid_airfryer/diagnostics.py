@@ -28,4 +28,5 @@ async def async_get_config_entry_diagnostics(
         | {"device": async_redact_data(entry.data["device"], TO_REDACT)},
         "last_update_success": coordinator.last_update_success,
         "status": None if status is None else async_redact_data(asdict(status), TO_REDACT),
+        "recent_messages": coordinator.recent_messages,
     }
