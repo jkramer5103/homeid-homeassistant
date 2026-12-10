@@ -1,13 +1,15 @@
 # Philips HomeID Airfryer for Home Assistant
 
 Custom integration for Philips HomeID **5000 Series XXL / HD9285** airfryers
-(SPECTRE platform; HD9280 and HD9255 are also accepted). Monitor and control
-cooking from Home Assistant dashboards, automations, and scripts.
+(SPECTRE platform). HD9280 and HD9255 can be selected too, but have not been
+tested. Monitor and control cooking from Home Assistant dashboards,
+automations, and scripts.
 
 Supported connections:
 
 - **Cloud (FUSION MQTT):** for appliances migrated to HomeID FUSION. This needs internet access.
 - **Local network:** HTTPS, or HTTP with AES, for appliances whose account record has local credentials.
+  Not yet tested with a real appliance.
 
 All required code is included. Only `paho-mqtt` is installed automatically by
 Home Assistant.
@@ -242,10 +244,16 @@ the card:
 | Start with the drawer open | refused in about 1.3 s, nothing sent |
 | Second tap while a command runs | refused straight away; the first one completes |
 
-Pushed status updates and the card's countdown and finish time were checked
-against the appliance's display. Edge cases the appliance rarely shows (dropped
-acknowledgements, busy replies, sleep) are covered by tests against a
-simulated appliance that behaves like the real one.
+Edge cases the appliance rarely shows (dropped acknowledgements, busy replies,
+sleep) are covered by tests against a simulated appliance that behaves like the
+real one. Other models and the local-network connection have not been tested
+with a real appliance.
+
+**Known issue:** once, a stop sent a couple of seconds after a cook started was
+reported by the airfryer as done, but the cook kept running. It did not happen
+again in repeated tries. If you see it, open an issue and attach the
+diagnostics download from the device page; it includes the recent messages
+exchanged with the airfryer.
 
 ## Development
 
